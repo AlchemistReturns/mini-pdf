@@ -30,7 +30,7 @@ var p *tea.Program
 func main() {
 	inDir := flag.String("in", "", "Input directory containing PDFs")
 	outDir := flag.String("out", "", "Output directory for compressed PDFs")
-	workers := flag.Int("workers", 4, "Number of concurrent workers")
+	workers := flag.Int("workers", 5, "Number of concurrent workers")
 	mode := flag.String("mode", "both", "Mode of operation: seq, conc, or both")
 
 	flag.Parse()
@@ -79,15 +79,45 @@ func getPDFFiles(dir string) ([]string, error) {
 	return files, nil
 }
 
-func compressFile(inFile, outFile string) error {
+func compressFile(inFile, outFile string) (int64, int64, error) {
+	origInfo, err := os.Stat(inFile)
+	if err != nil {
+		return 0, 0, err
+	}
+
 	conf := pdmodel.NewDefaultConfiguration()
-	return api.OptimizeFile(inFile, outFile, conf)
+	err = api.OptimizeFile(inFile, outFile, conf)
+	if err != nil {
+		return origInfo.Size(), 0, err
+	}
+
+	compInfo, err := os.Stat(outFile)
+	if err != nil {
+		return origInfo.Size(), 0, err
+	}
+
+	return origInfo.Size(), compInfo.Size(), nil
+}
+
+func formatBytes(b int64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(b)/float64(div), "KMGTPE"[exp])
 }
 
 // --- Bubbletea Setup ---
 
 type progressMsg struct {
 	fileName string
+	origSize int64
+	compSize int64
 	err      error
 }
 
@@ -119,6 +149,11 @@ type uiModel struct {
 	workers  int
 	seqDone  bool
 	concDone bool
+
+	originalSize   int64
+	compressedSize int64
+	seqDuration    time.Duration
+	concDuration   time.Duration
 }
 
 func initialModel(in, out, mode string, workers int, files []string) uiModel {
@@ -169,10 +204,15 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case startPassMsg:
 		m.currentPass = msg.passName
 		m.done = 0
-		return m, startWorkCmd(m)
+		m.originalSize = 0
+		m.compressedSize = 0
+		return m, tea.Batch(m.progress.SetPercent(0), startWorkCmd(m))
 
 	case progressMsg:
 		m.done++
+		m.originalSize += msg.origSize
+		m.compressedSize += msg.compSize
+
 		var logMsg string
 		if msg.err != nil {
 			logMsg = errStyle.Render(fmt.Sprintf("❌ Error compressing %s: %v", msg.fileName, msg.err))
@@ -194,8 +234,10 @@ func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		if msg.passName == "Sequential Compression" {
 			m.seqDone = true
+			m.seqDuration = msg.elapsed
 		} else {
 			m.concDone = true
+			m.concDuration = msg.elapsed
 		}
 
 		return m, startProcessing(m)
@@ -226,6 +268,29 @@ func (m uiModel) View() string {
 		for _, res := range m.results {
 			s.WriteString(infoStyle.Render(res) + "\n")
 		}
+
+		if m.originalSize > 0 {
+			saved := m.originalSize - m.compressedSize
+			percent := (float64(saved) / float64(m.originalSize)) * 100
+
+			statStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("43")).Bold(true)
+			s.WriteString(statStyle.Render("\n📊 Storage Stats:") + "\n")
+			s.WriteString(fmt.Sprintf("   Original Size:   %s\n", formatBytes(m.originalSize)))
+			s.WriteString(fmt.Sprintf("   Compressed Size: %s\n", formatBytes(m.compressedSize)))
+			s.WriteString(infoStyle.Render(fmt.Sprintf("   Space Saved:     %s (%.1f%%)", formatBytes(saved), percent)) + "\n")
+		}
+
+		if m.seqDone && m.concDone && m.seqDuration > 0 && m.concDuration > 0 {
+			timeSaved := m.seqDuration - m.concDuration
+			if timeSaved > 0 {
+				speedup := float64(m.seqDuration) / float64(m.concDuration)
+				timeStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Bold(true)
+				s.WriteString(timeStyle.Render("\n⏱️  Performance Stats:") + "\n")
+				s.WriteString(fmt.Sprintf("   Time Saved: %s\n", timeSaved.Round(time.Millisecond)))
+				s.WriteString(infoStyle.Render(fmt.Sprintf("   Speedup:    %.1fx faster", speedup)) + "\n")
+			}
+		}
+
 		s.WriteString("\n")
 		return s.String()
 	}
@@ -255,9 +320,9 @@ func startWorkCmd(m uiModel) tea.Cmd {
 
 		if m.currentPass == "Sequential Compression" {
 			for _, f := range m.files {
-				err := compressFile(filepath.Join(m.inDir, f), filepath.Join(m.outDir, f))
+				orig, comp, err := compressFile(filepath.Join(m.inDir, f), filepath.Join(m.outDir, f))
 				if p != nil {
-					p.Send(progressMsg{fileName: f, err: err})
+					p.Send(progressMsg{fileName: f, origSize: orig, compSize: comp, err: err})
 				}
 			}
 		} else {
@@ -270,9 +335,9 @@ func startWorkCmd(m uiModel) tea.Cmd {
 				go func() {
 					defer wg.Done()
 					for f := range jobs {
-						err := compressFile(filepath.Join(m.inDir, f), filepath.Join(m.outDir, f))
+						orig, comp, err := compressFile(filepath.Join(m.inDir, f), filepath.Join(m.outDir, f))
 						if p != nil {
-							p.Send(progressMsg{fileName: f, err: err})
+							p.Send(progressMsg{fileName: f, origSize: orig, compSize: comp, err: err})
 						}
 					}
 				}()
