@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -327,6 +328,25 @@ func startWorkCmd(m uiModel) tea.Cmd {
 			}
 		} else {
 			// concurrent
+			type fileJob struct {
+				name string
+				size int64
+			}
+			var fileJobs []fileJob
+			for _, f := range m.files {
+				info, err := os.Stat(filepath.Join(m.inDir, f))
+				size := int64(0)
+				if err == nil {
+					size = info.Size()
+				}
+				fileJobs = append(fileJobs, fileJob{name: f, size: size})
+			}
+
+			// Sort by size descending so largest files start earlier and don't stall the final batch
+			sort.Slice(fileJobs, func(i, j int) bool {
+				return fileJobs[i].size > fileJobs[j].size
+			})
+
 			jobs := make(chan string, len(m.files))
 			var wg sync.WaitGroup
 
@@ -343,8 +363,8 @@ func startWorkCmd(m uiModel) tea.Cmd {
 				}()
 			}
 
-			for _, f := range m.files {
-				jobs <- f
+			for _, fj := range fileJobs {
+				jobs <- fj.name
 			}
 			close(jobs)
 			wg.Wait()
