@@ -10,9 +10,22 @@ import (
 	"sync"
 	"time"
 
+	"github.com/charmbracelet/bubbles/progress"
+	"github.com/charmbracelet/bubbles/spinner"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/pdfcpu/pdfcpu/pkg/api"
-	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
+	pdmodel "github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 )
+
+var (
+	titleStyle = lipgloss.NewStyle().Margin(1, 0, 1, 0).Padding(0, 1).Foreground(lipgloss.Color("#FFF7DB")).Background(lipgloss.Color("#F25D94")).Bold(true)
+	logStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	errStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+	infoStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("69"))
+)
+
+var p *tea.Program
 
 func main() {
 	inDir := flag.String("in", "", "Input directory containing PDFs")
@@ -42,22 +55,12 @@ func main() {
 		return
 	}
 
-	fmt.Printf("Found %d PDF file(s) in %s\n", len(files), *inDir)
+	m := initialModel(*inDir, *outDir, *mode, *workers, files)
+	p = tea.NewProgram(m)
 
-	if *mode == "seq" || *mode == "both" {
-		fmt.Println("\n--- Sequential Compression ---")
-		start := time.Now()
-		compressSequential(*inDir, *outDir, files)
-		elapsed := time.Since(start)
-		fmt.Printf("Sequential compression took: %s\n", elapsed)
-	}
-
-	if *mode == "conc" || *mode == "both" {
-		fmt.Println("\n--- Concurrent Compression ---")
-		start := time.Now()
-		compressConcurrent(*inDir, *outDir, files, *workers)
-		elapsed := time.Since(start)
-		fmt.Printf("Concurrent compression took: %s\n", elapsed)
+	if _, err := p.Run(); err != nil {
+		fmt.Printf("Error running program: %v", err)
+		os.Exit(1)
 	}
 }
 
@@ -76,57 +79,212 @@ func getPDFFiles(dir string) ([]string, error) {
 	return files, nil
 }
 
-func compressSequential(inDir, outDir string, files []string) {
-	for _, f := range files {
-		inFile := filepath.Join(inDir, f)
-		outFile := filepath.Join(outDir, f)
-		
-		conf := model.NewDefaultConfiguration()
-		err := api.OptimizeFile(inFile, outFile, conf)
-		if err != nil {
-			log.Printf("Failed to compress %s: %v", f, err)
-		} else {
-			fmt.Printf("Compressed (Seq): %s\n", f)
+func compressFile(inFile, outFile string) error {
+	conf := pdmodel.NewDefaultConfiguration()
+	return api.OptimizeFile(inFile, outFile, conf)
+}
+
+// --- Bubbletea Setup ---
+
+type progressMsg struct {
+	fileName string
+	err      error
+}
+
+type startPassMsg struct {
+	passName string
+}
+
+type passDoneMsg struct {
+	passName string
+	elapsed  time.Duration
+}
+
+type allDoneMsg struct{}
+
+type uiModel struct {
+	spinner     spinner.Model
+	progress    progress.Model
+	files       []string
+	inDir       string
+	outDir      string
+	total       int
+	done        int
+	currentPass string
+	logs        []string
+	results     []string
+	quitting    bool
+
+	mode     string
+	workers  int
+	seqDone  bool
+	concDone bool
+}
+
+func initialModel(in, out, mode string, workers int, files []string) uiModel {
+	s := spinner.New()
+	s.Spinner = spinner.Dot
+	s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("205"))
+
+	prog := progress.New(progress.WithDefaultGradient())
+
+	return uiModel{
+		spinner:  s,
+		progress: prog,
+		files:    files,
+		inDir:    in,
+		outDir:   out,
+		total:    len(files),
+		mode:     mode,
+		workers:  workers,
+	}
+}
+
+func (m uiModel) Init() tea.Cmd {
+	return tea.Batch(
+		m.spinner.Tick,
+		startProcessing(m),
+	)
+}
+
+func startProcessing(m uiModel) tea.Cmd {
+	return func() tea.Msg {
+		if m.mode == "seq" || (m.mode == "both" && !m.seqDone) {
+			return startPassMsg{passName: "Sequential Compression"}
+		} else if m.mode == "conc" || (m.mode == "both" && m.seqDone && !m.concDone) {
+			return startPassMsg{passName: "Concurrent Compression"}
 		}
+		return allDoneMsg{}
 	}
 }
 
-type Job struct {
-	inFile  string
-	outFile string
-}
-
-func worker(id int, jobs <-chan Job, wg *sync.WaitGroup) {
-	defer wg.Done()
-	for j := range jobs {
-		conf := model.NewDefaultConfiguration()
-		err := api.OptimizeFile(j.inFile, j.outFile, conf)
-		if err != nil {
-			log.Printf("[Worker %d] Failed to compress %s: %v\n", id, filepath.Base(j.inFile), err)
-		} else {
-			fmt.Printf("[Worker %d] Compressed: %s\n", id, filepath.Base(j.inFile))
+func (m uiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		if msg.String() == "ctrl+c" || msg.String() == "q" {
+			m.quitting = true
+			return m, tea.Quit
 		}
+
+	case startPassMsg:
+		m.currentPass = msg.passName
+		m.done = 0
+		return m, startWorkCmd(m)
+
+	case progressMsg:
+		m.done++
+		var logMsg string
+		if msg.err != nil {
+			logMsg = errStyle.Render(fmt.Sprintf("❌ Error compressing %s: %v", msg.fileName, msg.err))
+		} else {
+			logMsg = logStyle.Render(fmt.Sprintf("✅ Compressed: %s", msg.fileName))
+		}
+
+		m.logs = append(m.logs, logMsg)
+		if len(m.logs) > 6 {
+			m.logs = m.logs[1:]
+		}
+
+		cmd := m.progress.SetPercent(float64(m.done) / float64(m.total))
+		return m, cmd
+
+	case passDoneMsg:
+		result := fmt.Sprintf("✨ [%s] completed in %s", msg.passName, msg.elapsed)
+		m.results = append(m.results, result)
+
+		if msg.passName == "Sequential Compression" {
+			m.seqDone = true
+		} else {
+			m.concDone = true
+		}
+
+		return m, startProcessing(m)
+
+	case allDoneMsg:
+		m.quitting = true
+		return m, tea.Quit
+
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		if !m.quitting {
+			m.spinner, cmd = m.spinner.Update(msg)
+		}
+		return m, cmd
+
+	case progress.FrameMsg:
+		progressModel, cmd := m.progress.Update(msg)
+		m.progress = progressModel.(progress.Model)
+		return m, cmd
 	}
+	return m, nil
 }
 
-func compressConcurrent(inDir, outDir string, files []string, numWorkers int) {
-	jobs := make(chan Job, len(files))
-	var wg sync.WaitGroup
-
-	// Starting workers
-	for w := 1; w <= numWorkers; w++ {
-		wg.Add(1)
-		go worker(w, jobs, &wg)
+func (m uiModel) View() string {
+	if m.quitting {
+		var s strings.Builder
+		s.WriteString(titleStyle.Render("PDF Compression Complete! 🚀") + "\n\n")
+		for _, res := range m.results {
+			s.WriteString(infoStyle.Render(res) + "\n")
+		}
+		s.WriteString("\n")
+		return s.String()
 	}
 
-	// Sending jobs
-	for _, f := range files {
-		inFile := filepath.Join(inDir, f)
-		outFile := filepath.Join(outDir, f)
-		jobs <- Job{inFile, outFile}
-	}
-	close(jobs)
+	var s strings.Builder
 
-	// Waiting for all workers to finish
-	wg.Wait()
+	s.WriteString(titleStyle.Render("PDF Compressor") + "\n")
+
+	if m.currentPass != "" {
+		s.WriteString(fmt.Sprintf("%s %s\n\n", m.spinner.View(), infoStyle.Render("Running Pass: "+m.currentPass)))
+	}
+
+	s.WriteString(m.progress.View() + "\n\n")
+
+	for _, l := range m.logs {
+		s.WriteString(l + "\n")
+	}
+
+	s.WriteString("\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("Press q to quit.") + "\n")
+
+	return s.String()
+}
+
+func startWorkCmd(m uiModel) tea.Cmd {
+	return func() tea.Msg {
+		start := time.Now()
+
+		if m.currentPass == "Sequential Compression" {
+			for _, f := range m.files {
+				err := compressFile(filepath.Join(m.inDir, f), filepath.Join(m.outDir, f))
+				if p != nil {
+					p.Send(progressMsg{fileName: f, err: err})
+				}
+			}
+		} else {
+			// concurrent
+			jobs := make(chan string, len(m.files))
+			var wg sync.WaitGroup
+
+			for w := 1; w <= m.workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for f := range jobs {
+						err := compressFile(filepath.Join(m.inDir, f), filepath.Join(m.outDir, f))
+						if p != nil {
+							p.Send(progressMsg{fileName: f, err: err})
+						}
+					}
+				}()
+			}
+
+			for _, f := range m.files {
+				jobs <- f
+			}
+			close(jobs)
+			wg.Wait()
+		}
+
+		return passDoneMsg{passName: m.currentPass, elapsed: time.Since(start)}
+	}
 }
